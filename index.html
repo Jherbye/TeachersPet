@@ -80,7 +80,7 @@ $("save").onclick=()=>{
 };
 
 const v=$("v"),c=$("c"),ctx=c.getContext("2d",{willReadFrequently:true});
-let dbg="",stream=null,hold=0,absent=0,armed=true,busy=false,prev=null,timer=null;
+let note="",dbg="",stream=null,hold=0,absent=0,armed=true,busy=false,prev=null,timer=null;
 function setStatus(t){$("status").textContent=t}
 
 async function startCam(){
@@ -203,15 +203,22 @@ async function capture(){
   const card=document.createElement("div");card.className="res";
   card.innerHTML='<img src="'+url+'"><small>'+new Date().toLocaleTimeString()+'</small><pre>Sending to AI…</pre>';
   $("out").prepend(card);
+  await sendCard(card,url);
+}
+async function sendCard(card,url){
+  busy=true;note="";
+  const pre=card.querySelector("pre");
+  card.querySelectorAll("button").forEach(x=>x.remove());
   setStatus("Scanned. Waiting for the AI answer…");
-  let sec=0;const tm=setInterval(()=>{sec++;card.querySelector("pre").textContent="Sending to AI… "+sec+"s"},1000);
+  let sec=0;const tm=setInterval(()=>{sec++;pre.textContent="Sending to AI… "+sec+"s"+note},1000);
   try{
-    const ans=await askAI(url.split(",")[1]);
-    card.querySelector("pre").textContent=ans;
+    pre.textContent=await askAI(url.split(",")[1]);
     setStatus("Answer ready. Remove the page to scan the next one.");
   }catch(e){
-    card.querySelector("pre").textContent="Error: "+e.message;
-    setStatus("AI error. Check your key and model in Settings.");
+    pre.textContent="Error: "+e.message;
+    const bt=document.createElement("button");bt.textContent="Try again";
+    bt.onclick=()=>{if(!busy)sendCard(card,url)};card.appendChild(bt);
+    setStatus("AI error. Tap “Try again” under the photo.");
   }
   clearInterval(tm);busy=false;
 }
@@ -238,21 +245,57 @@ async function listModels(){
   }catch(e){$("mlist").textContent="Error: "+e.message}
 }
 $("test").onclick=testAI;$("lm").onclick=listModels;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const busyErr=e=>[429,500,502,503,504,529].includes(e.status)||/high demand|overload|unavailable|try again later/i.test(e.message||"");
+const GL="https://generativelanguage.googleapis.com/v1beta/models";
+async function geminiCall(model,b64,txt){
+  const r=await tfetch(GL+"/"+encodeURIComponent(model)+":generateContent",{
+    method:"POST",headers:{"Content-Type":"application/json","x-goog-api-key":cfg.key},
+    body:JSON.stringify({contents:[{parts:[{text:txt||cfg.prompt}].concat(b64?[{inline_data:{mime_type:"image/jpeg",data:b64}}]:[])}]})},45000);
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok){const e=new Error(j.error?.message||("HTTP "+r.status));e.status=r.status;throw e}
+  return (j.candidates?.[0]?.content?.parts||[]).map(p=>p.text||"").join("")||"(no answer returned)";
+}
+async function fallbackModels(){
+  const r=await tfetch(GL+"?pageSize=100",{headers:{"x-goog-api-key":cfg.key}},15000);
+  const j=await r.json();
+  return (j.models||[]).filter(m=>(m.supportedGenerationMethods||[]).includes("generateContent"))
+    .map(m=>m.name.replace("models/","")).filter(n=>/flash/.test(n)&&!/image|tts|audio|live|embed|robotics|computer|thinking|exp/.test(n)&&n!==cfg.model)
+    .sort().reverse().slice(0,3);
+}
+async function askGemini(b64,txt){
+  let models=[cfg.model],expanded=false,lastErr;
+  for(let i=0;i<models.length;i++){
+    for(let a=0;a<3;a++){
+      try{note=i?" (backup: "+models[i]+")":"";return await geminiCall(models[i],b64,txt)}
+      catch(e){
+        lastErr=e;
+        if(!busyErr(e)){if(i===0)throw e;break}
+        if(a<2){note=" (busy, retrying…)";await sleep(2500*(a+1))}
+      }
+    }
+    if(!expanded){expanded=true;note=" (busy, trying backup models…)";try{models=models.concat(await fallbackModels())}catch(e){}}
+  }
+  throw new Error("Google's AI is too busy right now. Wait a minute and tap Try again. ("+lastErr.message+")");
+}
+async function askAnthropic(b64,txt){
+  let lastErr;
+  for(let a=0;a<3;a++){
+    try{
+      const r=await tfetch("https://api.anthropic.com/v1/messages",{
+        method:"POST",
+        headers:{"content-type":"application/json","x-api-key":cfg.key,"anthropic-version":"2023-06-01","anthropic-dangerous-direct-browser-access":"true"},
+        body:JSON.stringify({model:cfg.model,max_tokens:2000,messages:[{role:"user",content:(b64?[{type:"image",source:{type:"base64",media_type:"image/jpeg",data:b64}}]:[]).concat([{type:"text",text:txt||cfg.prompt}])}]})},45000);
+      const j=await r.json().catch(()=>({}));
+      if(!r.ok){const e=new Error(j.error?.message||("HTTP "+r.status));e.status=r.status;throw e}
+      return (j.content||[]).map(p=>p.text||"").join("")||"(no answer returned)";
+    }catch(e){lastErr=e;if(!busyErr(e))throw e;if(a<2){note=" (busy, retrying…)";await sleep(2500*(a+1))}}
+  }
+  throw new Error("The AI is too busy right now. Tap Try again in a minute. ("+lastErr.message+")");
+}
 async function askAI(b64,txt){
   if(!cfg.key)throw new Error("Add your API key in Settings first.");
-  if(cfg.provider==="gemini"){
-    const r=await tfetch("https://generativelanguage.googleapis.com/v1beta/models/"+encodeURIComponent(cfg.model)+":generateContent",{
-      method:"POST",headers:{"Content-Type":"application/json","x-goog-api-key":cfg.key},
-      body:JSON.stringify({contents:[{parts:[{text:txt||cfg.prompt}].concat(b64?[{inline_data:{mime_type:"image/jpeg",data:b64}}]:[])}]})});
-    const j=await r.json();if(!r.ok)throw new Error(j.error?.message||r.status);
-    return (j.candidates?.[0]?.content?.parts||[]).map(p=>p.text||"").join("")||"(no answer returned)";
-  }
-  const r=await tfetch("https://api.anthropic.com/v1/messages",{
-    method:"POST",
-    headers:{"content-type":"application/json","x-api-key":cfg.key,"anthropic-version":"2023-06-01","anthropic-dangerous-direct-browser-access":"true"},
-    body:JSON.stringify({model:cfg.model,max_tokens:2000,messages:[{role:"user",content:(b64?[{type:"image",source:{type:"base64",media_type:"image/jpeg",data:b64}}]:[]).concat([{type:"text",text:txt||cfg.prompt}])}]})});
-  const j=await r.json();if(!r.ok)throw new Error(j.error?.message||r.status);
-  return (j.content||[]).map(p=>p.text||"").join("")||"(no answer returned)";
+  return cfg.provider==="gemini"?askGemini(b64,txt):askAnthropic(b64,txt);
 }
 </script>
 </body>
