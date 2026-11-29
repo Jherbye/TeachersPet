@@ -12,7 +12,7 @@ body{margin:0;font:16px system-ui,sans-serif;background:var(--bg);color:var(--fg
 h1{font-size:20px;margin:4px 0 10px}
 #cam{position:relative;background:#000;border-radius:12px;overflow:hidden;aspect-ratio:4/3}
 video{width:100%;height:100%;object-fit:fill;display:block}
-#roi{position:absolute;left:3%;bottom:3%;width:35%;height:45%;border:3px dashed #f5a623;border-radius:6px;transition:.2s}
+#roi{position:absolute;left:2%;bottom:2%;width:28%;height:30%;border:3px dashed #f5a623;border-radius:6px;transition:.2s}
 #roi.ok{border-color:#22c55e;border-style:solid}
 #flash{position:absolute;inset:0;background:#fff;opacity:0;pointer-events:none;transition:opacity .3s}
 #status{margin:8px 0;padding:8px 10px;background:var(--card);border-radius:8px;font-size:14px}
@@ -49,6 +49,8 @@ textarea{min-height:90px}
   <input id="model">
   <label>Camera</label>
   <select id="camsel"><option value="environment">Back camera</option><option value="user">Front camera</option></select>
+  <label>Smallest L to detect: <b id="sizev"></b>% of paper width (lower = accepts smaller L)</label>
+  <input id="size" type="range" min="1.5" max="12" step="0.5">
   <label>Instructions for the AI</label>
   <textarea id="prompt"></textarea>
   <div class="row"><button class="p" id="save">Save settings</button></div>
@@ -60,16 +62,18 @@ textarea{min-height:90px}
 <script>
 const $=id=>document.getElementById(id);
 const DEF_PROMPT="This is a photo of a student's worksheet or test. Read every question and give the correct answer for each, numbered the same way as on the paper. Be brief: answer first, then at most one short line of explanation for math or reasoning. Ignore the L mark in the bottom-left corner. If something is unreadable, say which question.";
-const MODELS={gemini:"gemini-2.5-flash",anthropic:"claude-sonnet-5-5"};
-let cfg={provider:"gemini",key:"",model:MODELS.gemini,cam:"environment",prompt:DEF_PROMPT};
+const MODELS={gemini:"gemini-3.8-flash",anthropic:"claude-sonnet-5-5"};
+let cfg={provider:"gemini",key:"",model:MODELS.gemini,cam:"environment",prompt:DEF_PROMPT,size:3.5};
 try{Object.assign(cfg,JSON.parse(localStorage.getItem("cfg")||"{}"))}catch(e){}
+if(cfg.provider==="gemini"&&/^gemini-2\.5/.test(cfg.model))cfg.model=MODELS.gemini;
 
-function fill(){$("prov").value=cfg.provider;$("key").value=cfg.key;$("model").value=cfg.model;$("camsel").value=cfg.cam;$("prompt").value=cfg.prompt}
+function fill(){$("prov").value=cfg.provider;$("key").value=cfg.key;$("model").value=cfg.model;$("camsel").value=cfg.cam;$("prompt").value=cfg.prompt;$("size").value=cfg.size;$("sizev").textContent=cfg.size}
+$("size").oninput=()=>{$("sizev").textContent=$("size").value}
 fill();
 if(!cfg.key)$("set").open=true;
 $("prov").onchange=()=>{$("model").value=MODELS[$("prov").value]};
 $("save").onclick=()=>{
-  cfg={provider:$("prov").value,key:$("key").value.trim(),model:$("model").value.trim(),cam:$("camsel").value,prompt:$("prompt").value.trim()||DEF_PROMPT};
+  cfg={provider:$("prov").value,key:$("key").value.trim(),model:$("model").value.trim(),cam:$("camsel").value,prompt:$("prompt").value.trim()||DEF_PROMPT,size:+$("size").value};
   try{localStorage.setItem("cfg",JSON.stringify(cfg))}catch(e){}
   $("set").open=false;setStatus("Settings saved.");if(stream)startCam();
 };
@@ -110,30 +114,35 @@ function best(get,n,m){
 }
 
 function detectL(){
-  const W=320,H=Math.round(W*v.videoHeight/v.videoWidth);
+  const W=640,H=Math.round(W*v.videoHeight/v.videoWidth);
   c.width=W;c.height=H;ctx.drawImage(v,0,0,W,H);
-  const rx=Math.round(W*.03),rw=Math.round(W*.35),ry=Math.round(H*.52),rh=Math.round(H*.45);
+  const rx=Math.round(W*.02),rw=Math.round(W*.28),ry=Math.round(H*.68),rh=Math.round(H*.30);
   const d=ctx.getImageData(rx,ry,rw,rh).data;
   const lum=new Float32Array(rw*rh);let sum=0;
   for(let i=0;i<lum.length;i++){const l=.3*d[i*4]+.59*d[i*4+1]+.11*d[i*4+2];lum[i]=l;sum+=l}
-  const thr=Math.min(sum/lum.length*.6,130);
+  const thr=Math.min(sum/lum.length*.7,140);
   const m=new Uint8Array(lum.length);let dark=0;
   for(let i=0;i<lum.length;i++){if(lum[i]<thr){m[i]=1;dark++}}
-  // stability: compare coarse sample of whole frame with previous
-  const full=ctx.getImageData(0,0,W,H).data;let sig=[];
-  for(let i=0;i<full.length;i+=128)sig.push(full[i]);
+  // stability: coarse sample of the whole frame vs previous
+  const full=ctx.getImageData(0,0,W,H).data;const sig=[];
+  for(let i=0;i<full.length;i+=256)sig.push(full[i]);
   let stable=false;
   if(prev&&prev.length===sig.length){let df=0;for(let i=0;i<sig.length;i++)df+=Math.abs(sig[i]-prev[i]);stable=df/sig.length<6}
   prev=sig;
-  if(dark/m.length>.3||dark<20)return{ok:false,stable};
-  const V=best((x,y)=>m[y*rw+x],rw,rh);   // vertical stroke
-  const Hh=best((y,x)=>m[y*rw+x],rh,rw);  // horizontal stroke
-  const tol=Math.max(6,rh*.15);
-  let ok=V.run>=rh*.55&&Hh.run>=rw*.55&&Math.abs(V.end-Hh.idx)<=tol&&Math.abs(Hh.start-V.idx)<=tol&&V.idx<rw*.5&&Hh.idx>rh*.5;
-  if(ok){ // nothing dark in the upper-right (rejects boxes/tables)
-    let n=0,t=0;
-    for(let y=0;y<Hh.idx-tol;y++)for(let x=V.idx+tol;x<rw;x++){t++;n+=m[y*rw+x]}
-    if(t&&n/t>.05)ok=false;
+  if(dark/m.length>.25||dark<8)return{ok:false,stable};
+  const minArm=Math.max(10,Math.round(W*cfg.size/100));
+  const V=best((x,y)=>m[y*rw+x],rw,rh);   // vertical stroke: idx=x, start=top y, end=bottom y
+  const Hh=best((y,x)=>m[y*rw+x],rh,rw);  // horizontal stroke: idx=y, start=left x, end=right x
+  const tol=Math.max(4,Math.round(minArm*.35));
+  const dens=(x0,y0,x1,y1)=>{let n=0,t=0;for(let y=Math.max(0,y0);y<=Math.min(rh-1,y1);y++)for(let x=Math.max(0,x0);x<=Math.min(rw-1,x1);x++){t++;n+=m[y*rw+x]}return t?n/t:0};
+  let ok=V.run>=minArm&&Hh.run>=minArm&&V.run<rh*.95&&Hh.run<rw*.95
+    &&Math.abs(V.end-Hh.idx)<=tol&&Math.abs(Hh.start-V.idx)<=tol;
+  if(ok){
+    // arms must END (not continue as a line or table border)
+    if(dens(V.idx-1,V.start-4,V.idx+2,V.start-2)>.5)ok=false;
+    if(dens(Hh.end+2,Hh.idx-1,Hh.end+4,Hh.idx+2)>.5)ok=false;
+    // inside of the L (upper-right of the corner) must be empty
+    if(ok&&dens(V.idx+tol,Hh.idx-V.run,V.idx+Hh.run,Hh.idx-tol)>.08)ok=false;
   }
   return{ok,stable};
 }
@@ -157,7 +166,7 @@ function analyze(){
 
 async function capture(){
   busy=true;
-  const s=Math.min(1,1600/Math.max(v.videoWidth,v.videoHeight));
+  const s=Math.min(1,2000/Math.max(v.videoWidth,v.videoHeight));
   const cv=document.createElement("canvas");cv.width=Math.round(v.videoWidth*s);cv.height=Math.round(v.videoHeight*s);
   cv.getContext("2d").drawImage(v,0,0,cv.width,cv.height);
   const url=cv.toDataURL("image/jpeg",.88);
