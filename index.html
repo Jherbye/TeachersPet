@@ -118,9 +118,11 @@ function detectL(){
   c.width=W;c.height=H;ctx.drawImage(v,0,0,W,H);
   const rx=Math.round(W*.02),rw=Math.round(W*.28),ry=Math.round(H*.68),rh=Math.round(H*.30);
   const d=ctx.getImageData(rx,ry,rw,rh).data;
-  const lum=new Float32Array(rw*rh);let sum=0;
-  for(let i=0;i<lum.length;i++){const l=.3*d[i*4]+.59*d[i*4+1]+.11*d[i*4+2];lum[i]=l;sum+=l}
-  const thr=Math.min(sum/lum.length*.7,140);
+  const lum=new Float32Array(rw*rh),hist=new Uint32Array(256);
+  for(let i=0;i<lum.length;i++){const l=.3*d[i*4]+.59*d[i*4+1]+.11*d[i*4+2];lum[i]=l;hist[Math.min(255,l|0)]++}
+  // paper brightness = 85th percentile; ink must be clearly darker (ignores faint ruled lines)
+  let acc=0,bg=255;for(let k=0;k<256;k++){acc+=hist[k];if(acc>=lum.length*.85){bg=k;break}}
+  const thr=bg*.6;
   const m=new Uint8Array(lum.length);let dark=0;
   for(let i=0;i<lum.length;i++){if(lum[i]<thr){m[i]=1;dark++}}
   // stability: coarse sample of the whole frame vs previous
@@ -129,20 +131,41 @@ function detectL(){
   let stable=false;
   if(prev&&prev.length===sig.length){let df=0;for(let i=0;i<sig.length;i++)df+=Math.abs(sig[i]-prev[i]);stable=df/sig.length<6}
   prev=sig;
-  if(dark/m.length>.25||dark<8)return{ok:false,stable};
+  if(dark<8||dark/m.length>.3)return{ok:false,stable};
   const minArm=Math.max(10,Math.round(W*cfg.size/100));
-  const V=best((x,y)=>m[y*rw+x],rw,rh);   // vertical stroke: idx=x, start=top y, end=bottom y
-  const Hh=best((y,x)=>m[y*rw+x],rh,rw);  // horizontal stroke: idx=y, start=left x, end=right x
-  const tol=Math.max(4,Math.round(minArm*.35));
-  const dens=(x0,y0,x1,y1)=>{let n=0,t=0;for(let y=Math.max(0,y0);y<=Math.min(rh-1,y1);y++)for(let x=Math.max(0,x0);x<=Math.min(rw-1,x1);x++){t++;n+=m[y*rw+x]}return t?n/t:0};
-  let ok=V.run>=minArm&&Hh.run>=minArm&&V.run<rh*.95&&Hh.run<rw*.95
-    &&Math.abs(V.end-Hh.idx)<=tol&&Math.abs(Hh.start-V.idx)<=tol;
-  if(ok){
-    // arms must END (not continue as a line or table border)
-    if(dens(V.idx-1,V.start-4,V.idx+2,V.start-2)>.5)ok=false;
-    if(dens(Hh.end+2,Hh.idx-1,Hh.end+4,Hh.idx+2)>.5)ok=false;
-    // inside of the L (upper-right of the corner) must be empty
-    if(ok&&dens(V.idx+tol,Hh.idx-V.run,V.idx+Hh.run,Hh.idx-tol)>.08)ok=false;
+  // connected ink blobs (8-neighbour)
+  const lab=new Int32Array(rw*rh),stack=new Int32Array(rw*rh),comps=[];let id=0;
+  for(let s0=0;s0<m.length;s0++){
+    if(!m[s0]||lab[s0])continue;
+    id++;let sp=0;stack[sp++]=s0;lab[s0]=id;
+    let area=0,x0=1e9,x1=-1,y0=1e9,y1=-1;
+    while(sp){
+      const p=stack[--sp],x=p%rw,y=(p/rw)|0;area++;
+      if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;
+      for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
+        const nx=x+dx,ny=y+dy;if(nx<0||ny<0||nx>=rw||ny>=rh)continue;
+        const q=ny*rw+nx;if(m[q]&&!lab[q]){lab[q]=id;stack[sp++]=q}
+      }
+    }
+    comps.push({id,area,x0,x1,y0,y1});
+  }
+  comps.sort((a,b)=>b.area-a.area);
+  let ok=false;
+  for(const k of comps.slice(0,4)){
+    const bw=k.x1-k.x0+1,bh=k.y1-k.y0+1;
+    if(bw<minArm||bh<minArm||bw>rw*.97||bh>rh*.97)continue;
+    const asp=bw/bh;if(asp<.3||asp>3.3)continue;
+    // L-shaped blob: ink hugs the left side and the bottom, upper-right is empty (works for slanted/curvy hand-drawn L)
+    let A=0,C=0,topL=0,rightB=0;
+    for(let y=k.y0;y<=k.y1;y++)for(let x=k.x0;x<=k.x1;x++){
+      if(lab[y*rw+x]!==k.id)continue;
+      const fx=(x-k.x0)/bw,fy=(y-k.y0)/bh,inA=fx<.4,inB=fy>.6;
+      if(inA||inB)A++;
+      if(fx>.5&&fy<.5)C++;
+      if(inA&&fy<.25)topL++;
+      if(inB&&fx>.75)rightB++;
+    }
+    if(A/k.area>=.85&&C/k.area<=.05&&topL>=3&&rightB>=3){ok=true;break}
   }
   return{ok,stable};
 }
