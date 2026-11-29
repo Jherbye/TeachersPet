@@ -53,7 +53,8 @@ textarea{min-height:90px}
   <input id="size" type="range" min="1.5" max="12" step="0.5">
   <label>Instructions for the AI</label>
   <textarea id="prompt"></textarea>
-  <div class="row"><button class="p" id="save">Save settings</button></div>
+  <div class="row"><button class="p" id="save">Save settings</button><button id="test">Test AI</button><button id="lm">List models</button></div>
+  <div id="mlist" style="font-size:13px;color:var(--mut);word-break:break-word"></div>
 </details>
 
 <div id="out"></div>
@@ -79,7 +80,7 @@ $("save").onclick=()=>{
 };
 
 const v=$("v"),c=$("c"),ctx=c.getContext("2d",{willReadFrequently:true});
-let stream=null,hold=0,absent=0,armed=true,busy=false,prev=null,timer=null;
+let dbg="",stream=null,hold=0,absent=0,armed=true,busy=false,prev=null,timer=null;
 function setStatus(t){$("status").textContent=t}
 
 async function startCam(){
@@ -122,17 +123,20 @@ function detectL(){
   for(let i=0;i<lum.length;i++){const l=.3*d[i*4]+.59*d[i*4+1]+.11*d[i*4+2];lum[i]=l;hist[Math.min(255,l|0)]++}
   // paper brightness = 85th percentile; ink must be clearly darker (ignores faint ruled lines)
   let acc=0,bg=255;for(let k=0;k<256;k++){acc+=hist[k];if(acc>=lum.length*.85){bg=k;break}}
-  const thr=bg*.6;
+  const thr=bg*.65;
   const m=new Uint8Array(lum.length);let dark=0;
   for(let i=0;i<lum.length;i++){if(lum[i]<thr){m[i]=1;dark++}}
   // stability: coarse sample of the whole frame vs previous
   const full=ctx.getImageData(0,0,W,H).data;const sig=[];
   for(let i=0;i<full.length;i+=256)sig.push(full[i]);
   let stable=false;
-  if(prev&&prev.length===sig.length){let df=0;for(let i=0;i<sig.length;i++)df+=Math.abs(sig[i]-prev[i]);stable=df/sig.length<6}
+  if(prev&&prev.length===sig.length){let df=0;for(let i=0;i<sig.length;i++)df+=Math.abs(sig[i]-prev[i]);stable=df/sig.length<10}
   prev=sig;
   if(dark<8||dark/m.length>.3)return{ok:false,stable};
+  // join small pen gaps (1px dilation)
+  const m0=m.slice();for(let y=1;y<rh-1;y++)for(let x=1;x<rw-1;x++){const i=y*rw+x;if(!m0[i]&&(m0[i-1]||m0[i+1]||m0[i-rw]||m0[i+rw]))m[i]=1}
   const minArm=Math.max(10,Math.round(W*cfg.size/100));
+  dbg='no ink blob >= '+minArm+'px';
   // connected ink blobs (8-neighbour)
   const lab=new Int32Array(rw*rh),stack=new Int32Array(rw*rh),comps=[];let id=0;
   for(let s0=0;s0<m.length;s0++){
@@ -159,13 +163,14 @@ function detectL(){
     let A=0,C=0,topL=0,rightB=0;
     for(let y=k.y0;y<=k.y1;y++)for(let x=k.x0;x<=k.x1;x++){
       if(lab[y*rw+x]!==k.id)continue;
-      const fx=(x-k.x0)/bw,fy=(y-k.y0)/bh,inA=fx<.4,inB=fy>.6;
+      const fx=(x-k.x0)/bw,fy=(y-k.y0)/bh,inA=fx<.5,inB=fy>.5;
       if(inA||inB)A++;
-      if(fx>.5&&fy<.5)C++;
+      if(fx>.55&&fy<.45)C++;
       if(inA&&fy<.25)topL++;
       if(inB&&fx>.75)rightB++;
     }
-    if(A/k.area>=.85&&C/k.area<=.05&&topL>=3&&rightB>=3){ok=true;break}
+    dbg='blob '+bw+'x'+bh+', L-fit '+Math.round(A/k.area*100)+'%, empty-corner miss '+Math.round(C/k.area*100)+'%';
+    if(A/k.area>=.75&&C/k.area<=.12&&topL>=2&&rightB>=2){ok=true;break}
   }
   return{ok,stable};
 }
@@ -177,13 +182,13 @@ function analyze(){
   if(r.ok){
     absent=0;
     if(!armed){setStatus("Done. Remove the page or cover the L to scan the next one.");return}
-    hold=(r.stable?hold+1:0);
-    setStatus(hold?"L found. Hold still… "+hold+"/5":"L found. Hold the paper steady…");
-    if(hold>=5){hold=0;armed=false;capture()}
+    hold=(r.stable?hold+1:Math.max(0,hold-1));
+    setStatus(hold?"L found. Hold still… "+hold+"/4":"L found. Hold the paper steady…");
+    if(hold>=4){hold=0;armed=false;capture()}
   }else{
-    hold=0;absent++;
+    hold=Math.max(0,hold-1);absent++;
     if(absent>=6&&!armed){armed=true;setStatus("Ready for the next paper. Looking for the L…")}
-    else if(armed)setStatus("Looking for the L…");
+    else if(armed)setStatus("Looking for the L… ("+dbg+")");
   }
 }
 
@@ -199,6 +204,7 @@ async function capture(){
   card.innerHTML='<img src="'+url+'"><small>'+new Date().toLocaleTimeString()+'</small><pre>Sending to AI…</pre>';
   $("out").prepend(card);
   setStatus("Scanned. Waiting for the AI answer…");
+  let sec=0;const tm=setInterval(()=>{sec++;card.querySelector("pre").textContent="Sending to AI… "+sec+"s"},1000);
   try{
     const ans=await askAI(url.split(",")[1]);
     card.querySelector("pre").textContent=ans;
@@ -207,23 +213,44 @@ async function capture(){
     card.querySelector("pre").textContent="Error: "+e.message;
     setStatus("AI error. Check your key and model in Settings.");
   }
-  busy=false;
+  clearInterval(tm);busy=false;
 }
 
-async function askAI(b64){
+async function tfetch(u,o,ms=60000){
+  const ac=new AbortController(),t=setTimeout(()=>ac.abort(),ms);
+  try{return await fetch(u,{...o,signal:ac.signal})}
+  catch(e){if(e.name==="AbortError")throw new Error("No reply after "+ms/1000+"s. Check internet, API key and model name (Settings > List models).");throw e}
+  finally{clearTimeout(t)}
+}
+async function testAI(){
+  setStatus("Testing AI…");
+  try{const t=await askAI(null,"Reply with the single word OK.");setStatus("AI replied: "+t.slice(0,80))}
+  catch(e){setStatus("Test failed: "+e.message)}
+}
+async function listModels(){
+  const k=$("key").value.trim();
+  if($("prov").value!=="gemini"){$("mlist").textContent="Only for Gemini.";return}
+  $("mlist").textContent="Loading…";
+  try{
+    const r=await tfetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",{headers:{"x-goog-api-key":k}},20000);
+    const j=await r.json();if(!r.ok)throw new Error(j.error?.message||r.status);
+    $("mlist").textContent=(j.models||[]).filter(m=>(m.supportedGenerationMethods||[]).includes("generateContent")).map(m=>m.name.replace("models/","")).filter(n=>/flash|pro/.test(n)).join(", ")||"none found";
+  }catch(e){$("mlist").textContent="Error: "+e.message}
+}
+$("test").onclick=testAI;$("lm").onclick=listModels;
+async function askAI(b64,txt){
   if(!cfg.key)throw new Error("Add your API key in Settings first.");
   if(cfg.provider==="gemini"){
-    const r=await fetch("https://generativelanguage.googleapis.com/v1beta/models/"+encodeURIComponent(cfg.model)+":generateContent",{
+    const r=await tfetch("https://generativelanguage.googleapis.com/v1beta/models/"+encodeURIComponent(cfg.model)+":generateContent",{
       method:"POST",headers:{"Content-Type":"application/json","x-goog-api-key":cfg.key},
-      body:JSON.stringify({contents:[{parts:[{text:cfg.prompt},{inline_data:{mime_type:"image/jpeg",data:b64}}]}]})});
+      body:JSON.stringify({contents:[{parts:[{text:txt||cfg.prompt}].concat(b64?[{inline_data:{mime_type:"image/jpeg",data:b64}}]:[])}]})});
     const j=await r.json();if(!r.ok)throw new Error(j.error?.message||r.status);
     return (j.candidates?.[0]?.content?.parts||[]).map(p=>p.text||"").join("")||"(no answer returned)";
   }
-  const r=await fetch("https://api.anthropic.com/v1/messages",{
+  const r=await tfetch("https://api.anthropic.com/v1/messages",{
     method:"POST",
     headers:{"content-type":"application/json","x-api-key":cfg.key,"anthropic-version":"2023-06-01","anthropic-dangerous-direct-browser-access":"true"},
-    body:JSON.stringify({model:cfg.model,max_tokens:2000,messages:[{role:"user",content:[
-      {type:"image",source:{type:"base64",media_type:"image/jpeg",data:b64}},{type:"text",text:cfg.prompt}]}]})});
+    body:JSON.stringify({model:cfg.model,max_tokens:2000,messages:[{role:"user",content:(b64?[{type:"image",source:{type:"base64",media_type:"image/jpeg",data:b64}}]:[]).concat([{type:"text",text:txt||cfg.prompt}])}]})});
   const j=await r.json();if(!r.ok)throw new Error(j.error?.message||r.status);
   return (j.content||[]).map(p=>p.text||"").join("")||"(no answer returned)";
 }
