@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Auto Answer Scanner</title>
+<style>
+:root{--bg:#fff;--fg:#1a1a1a;--card:#f1f1ee;--ac:#1a7f4b;--mut:#666;--bd:#d8d8d2}
+@media(prefers-color-scheme:dark){:root{--bg:#151515;--fg:#eee;--card:#232323;--mut:#aaa;--bd:#3a3a3a}}
+*{box-sizing:border-box}
+body{margin:0;font:16px system-ui,sans-serif;background:var(--bg);color:var(--fg);padding:12px;max-width:760px;margin-inline:auto}
+h1{font-size:20px;margin:4px 0 10px}
+#cam{position:relative;background:#000;border-radius:12px;overflow:hidden;aspect-ratio:4/3}
+video{width:100%;height:100%;object-fit:fill;display:block}
+#roi{position:absolute;left:3%;bottom:3%;width:35%;height:45%;border:3px dashed #f5a623;border-radius:6px;transition:.2s}
+#roi.ok{border-color:#22c55e;border-style:solid}
+#flash{position:absolute;inset:0;background:#fff;opacity:0;pointer-events:none;transition:opacity .3s}
+#status{margin:8px 0;padding:8px 10px;background:var(--card);border-radius:8px;font-size:14px}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+button{font:inherit;padding:9px 14px;border:1px solid var(--bd);background:var(--card);color:var(--fg);border-radius:8px;cursor:pointer}
+button.p{background:var(--ac);color:#fff;border-color:var(--ac)}
+details{background:var(--card);border-radius:8px;padding:8px 10px;margin:8px 0}
+label{display:block;font-size:13px;color:var(--mut);margin:8px 0 2px}
+input,select,textarea{width:100%;font:inherit;padding:8px;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--fg)}
+textarea{min-height:90px}
+.res{background:var(--card);border-radius:10px;padding:10px;margin:10px 0}
+.res img{width:110px;float:right;margin:0 0 6px 10px;border-radius:6px}
+.res pre{white-space:pre-wrap;word-break:break-word;font:inherit;margin:6px 0 0}
+.res small{color:var(--mut)}
+</style>
+</head>
+<body>
+<h1>Auto Answer Scanner</h1>
+<div id="cam"><video id="v" playsinline muted></video><div id="roi"></div><div id="flash"></div></div>
+<div id="status">Press “Start camera”. Draw a dark L in the bottom-left corner of the paper.</div>
+<div class="row">
+  <button class="p" id="start">Start camera</button>
+  <button id="flip">Switch camera</button>
+  <button id="manual">Scan now</button>
+</div>
+
+<details id="set">
+  <summary>Settings</summary>
+  <label>AI provider</label>
+  <select id="prov"><option value="gemini">Google Gemini (free tier available)</option><option value="anthropic">Anthropic Claude</option></select>
+  <label>API key (saved only in this browser)</label>
+  <input id="key" type="password" autocomplete="off" placeholder="Paste your API key">
+  <label>Model name</label>
+  <input id="model">
+  <label>Camera</label>
+  <select id="camsel"><option value="environment">Back camera</option><option value="user">Front camera</option></select>
+  <label>Instructions for the AI</label>
+  <textarea id="prompt"></textarea>
+  <div class="row"><button class="p" id="save">Save settings</button></div>
+</details>
+
+<div id="out"></div>
+<canvas id="c" hidden></canvas>
+
+<script>
+const $=id=>document.getElementById(id);
+const DEF_PROMPT="This is a photo of a student's worksheet or test. Read every question and give the correct answer for each, numbered the same way as on the paper. Be brief: answer first, then at most one short line of explanation for math or reasoning. Ignore the L mark in the bottom-left corner. If something is unreadable, say which question.";
+const MODELS={gemini:"gemini-2.5-flash",anthropic:"claude-sonnet-5-5"};
+let cfg={provider:"gemini",key:"",model:MODELS.gemini,cam:"environment",prompt:DEF_PROMPT};
+try{Object.assign(cfg,JSON.parse(localStorage.getItem("cfg")||"{}"))}catch(e){}
+
+function fill(){$("prov").value=cfg.provider;$("key").value=cfg.key;$("model").value=cfg.model;$("camsel").value=cfg.cam;$("prompt").value=cfg.prompt}
+fill();
+if(!cfg.key)$("set").open=true;
+$("prov").onchange=()=>{$("model").value=MODELS[$("prov").value]};
+$("save").onclick=()=>{
+  cfg={provider:$("prov").value,key:$("key").value.trim(),model:$("model").value.trim(),cam:$("camsel").value,prompt:$("prompt").value.trim()||DEF_PROMPT};
+  try{localStorage.setItem("cfg",JSON.stringify(cfg))}catch(e){}
+  $("set").open=false;setStatus("Settings saved.");if(stream)startCam();
+};
+
+const v=$("v"),c=$("c"),ctx=c.getContext("2d",{willReadFrequently:true});
+let stream=null,hold=0,absent=0,armed=true,busy=false,prev=null,timer=null;
+function setStatus(t){$("status").textContent=t}
+
+async function startCam(){
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:cfg.cam,width:{ideal:1920},height:{ideal:1080}},audio:false});
+  }catch(e){setStatus("Camera error: "+e.message+" (the site must be opened with https).");return}
+  v.srcObject=stream;await v.play();
+  $("cam").style.aspectRatio=v.videoWidth+"/"+v.videoHeight;
+  hold=0;absent=0;armed=true;prev=null;
+  clearInterval(timer);timer=setInterval(analyze,200);
+  setStatus("Looking for the L…");
+}
+$("start").onclick=startCam;
+$("flip").onclick=()=>{cfg.cam=cfg.cam==="user"?"environment":"user";$("camsel").value=cfg.cam;try{localStorage.setItem("cfg",JSON.stringify(cfg))}catch(e){};startCam()};
+$("manual").onclick=()=>{if(stream&&!busy)capture()};
+
+// longest dark run along each line (gaps up to 2 px allowed). get(i,j): line i, position j
+function best(get,n,m){
+  let b={run:0,idx:0,start:0,end:0};
+  for(let i=0;i<n;i++){
+    let run=0,gap=0,st=0;
+    for(let j=0;j<m;j++){
+      if(get(i,j)){
+        if(run===0){st=j;gap=0}
+        run++;gap=0;
+        if(run>b.run){b={run,idx:i,start:st,end:j}}
+      }else if(run>0){gap++;if(gap>2){run=0;gap=0}else run++}
+    }
+  }
+  return b;
+}
+
+function detectL(){
+  const W=320,H=Math.round(W*v.videoHeight/v.videoWidth);
+  c.width=W;c.height=H;ctx.drawImage(v,0,0,W,H);
+  const rx=Math.round(W*.03),rw=Math.round(W*.35),ry=Math.round(H*.52),rh=Math.round(H*.45);
+  const d=ctx.getImageData(rx,ry,rw,rh).data;
+  const lum=new Float32Array(rw*rh);let sum=0;
+  for(let i=0;i<lum.length;i++){const l=.3*d[i*4]+.59*d[i*4+1]+.11*d[i*4+2];lum[i]=l;sum+=l}
+  const thr=Math.min(sum/lum.length*.6,130);
+  const m=new Uint8Array(lum.length);let dark=0;
+  for(let i=0;i<lum.length;i++){if(lum[i]<thr){m[i]=1;dark++}}
+  // stability: compare coarse sample of whole frame with previous
+  const full=ctx.getImageData(0,0,W,H).data;let sig=[];
+  for(let i=0;i<full.length;i+=128)sig.push(full[i]);
+  let stable=false;
+  if(prev&&prev.length===sig.length){let df=0;for(let i=0;i<sig.length;i++)df+=Math.abs(sig[i]-prev[i]);stable=df/sig.length<6}
+  prev=sig;
+  if(dark/m.length>.3||dark<20)return{ok:false,stable};
+  const V=best((x,y)=>m[y*rw+x],rw,rh);   // vertical stroke
+  const Hh=best((y,x)=>m[y*rw+x],rh,rw);  // horizontal stroke
+  const tol=Math.max(6,rh*.15);
+  let ok=V.run>=rh*.55&&Hh.run>=rw*.55&&Math.abs(V.end-Hh.idx)<=tol&&Math.abs(Hh.start-V.idx)<=tol&&V.idx<rw*.5&&Hh.idx>rh*.5;
+  if(ok){ // nothing dark in the upper-right (rejects boxes/tables)
+    let n=0,t=0;
+    for(let y=0;y<Hh.idx-tol;y++)for(let x=V.idx+tol;x<rw;x++){t++;n+=m[y*rw+x]}
+    if(t&&n/t>.05)ok=false;
+  }
+  return{ok,stable};
+}
+
+function analyze(){
+  if(busy||!v.videoWidth)return;
+  const r=detectL();
+  $("roi").classList.toggle("ok",r.ok);
+  if(r.ok){
+    absent=0;
+    if(!armed){setStatus("Done. Remove the page or cover the L to scan the next one.");return}
+    hold=(r.stable?hold+1:0);
+    setStatus(hold?"L found. Hold still… "+hold+"/5":"L found. Hold the paper steady…");
+    if(hold>=5){hold=0;armed=false;capture()}
+  }else{
+    hold=0;absent++;
+    if(absent>=6&&!armed){armed=true;setStatus("Ready for the next paper. Looking for the L…")}
+    else if(armed)setStatus("Looking for the L…");
+  }
+}
+
+async function capture(){
+  busy=true;
+  const s=Math.min(1,1600/Math.max(v.videoWidth,v.videoHeight));
+  const cv=document.createElement("canvas");cv.width=Math.round(v.videoWidth*s);cv.height=Math.round(v.videoHeight*s);
+  cv.getContext("2d").drawImage(v,0,0,cv.width,cv.height);
+  const url=cv.toDataURL("image/jpeg",.88);
+  $("flash").style.opacity=.9;setTimeout(()=>$("flash").style.opacity=0,120);
+  if(navigator.vibrate)navigator.vibrate(60);
+  const card=document.createElement("div");card.className="res";
+  card.innerHTML='<img src="'+url+'"><small>'+new Date().toLocaleTimeString()+'</small><pre>Sending to AI…</pre>';
+  $("out").prepend(card);
+  setStatus("Scanned. Waiting for the AI answer…");
+  try{
+    const ans=await askAI(url.split(",")[1]);
+    card.querySelector("pre").textContent=ans;
+    setStatus("Answer ready. Remove the page to scan the next one.");
+  }catch(e){
+    card.querySelector("pre").textContent="Error: "+e.message;
+    setStatus("AI error. Check your key and model in Settings.");
+  }
+  busy=false;
+}
+
+async function askAI(b64){
+  if(!cfg.key)throw new Error("Add your API key in Settings first.");
+  if(cfg.provider==="gemini"){
+    const r=await fetch("https://generativelanguage.googleapis.com/v1beta/models/"+encodeURIComponent(cfg.model)+":generateContent",{
+      method:"POST",headers:{"Content-Type":"application/json","x-goog-api-key":cfg.key},
+      body:JSON.stringify({contents:[{parts:[{text:cfg.prompt},{inline_data:{mime_type:"image/jpeg",data:b64}}]}]})});
+    const j=await r.json();if(!r.ok)throw new Error(j.error?.message||r.status);
+    return (j.candidates?.[0]?.content?.parts||[]).map(p=>p.text||"").join("")||"(no answer returned)";
+  }
+  const r=await fetch("https://api.anthropic.com/v1/messages",{
+    method:"POST",
+    headers:{"content-type":"application/json","x-api-key":cfg.key,"anthropic-version":"2023-06-01","anthropic-dangerous-direct-browser-access":"true"},
+    body:JSON.stringify({model:cfg.model,max_tokens:2000,messages:[{role:"user",content:[
+      {type:"image",source:{type:"base64",media_type:"image/jpeg",data:b64}},{type:"text",text:cfg.prompt}]}]})});
+  const j=await r.json();if(!r.ok)throw new Error(j.error?.message||r.status);
+  return (j.content||[]).map(p=>p.text||"").join("")||"(no answer returned)";
+}
+</script>
+</body>
+</html>
