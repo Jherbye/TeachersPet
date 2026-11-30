@@ -12,7 +12,7 @@ body{margin:0;font:16px system-ui,sans-serif;background:var(--bg);color:var(--fg
 h1{font-size:20px;margin:4px 0 10px}
 #cam{position:relative;background:#000;border-radius:12px;overflow:hidden;aspect-ratio:4/3}
 video{width:100%;height:100%;object-fit:fill;display:block}
-#roi{position:absolute;left:2%;bottom:2%;width:28%;height:30%;border:3px dashed #f5a623;border-radius:6px;transition:.2s}
+#roi{position:absolute;display:none;left:0;top:0;width:0;height:0;border:3px dashed #f5a623;border-radius:6px;transition:.2s}
 #roi.ok{border-color:#22c55e;border-style:solid}
 #flash{position:absolute;inset:0;background:#fff;opacity:0;pointer-events:none;transition:opacity .3s}
 #status{margin:8px 0;padding:8px 10px;background:var(--card);border-radius:8px;font-size:14px}
@@ -30,9 +30,9 @@ textarea{min-height:90px}
 </style>
 </head>
 <body>
-<h1>Auto Answer Scanner <small style="font-size:12px;color:var(--mut)">v7</small></h1>
+<h1>Auto Answer Scanner <small style="font-size:12px;color:var(--mut)">v8</small></h1>
 <div id="cam"><video id="v" playsinline muted></video><div id="roi"></div><div id="flash"></div></div>
-<div id="status">Press “Start camera”. Draw a dark L in the bottom-left corner of the paper.</div>
+<div id="status">Press “Start camera”, then stick the tape marker (L with a square dot) anywhere on the paper.</div>
 <div class="row">
   <button class="p" id="start">Start camera</button>
   <button id="flip">Switch camera</button>
@@ -49,7 +49,7 @@ textarea{min-height:90px}
   <input id="model">
   <label>Camera</label>
   <select id="camsel"><option value="environment">Back camera</option><option value="user">Front camera</option></select>
-  <label>Smallest L to detect: <b id="sizev"></b>% of paper width (lower = accepts smaller L)</label>
+  <label>Smallest marker to detect: <b id="sizev"></b>% of paper width (lower = accepts smaller L)</label>
   <input id="size" type="range" min="1.5" max="12" step="0.5">
   <label>Instructions for the AI</label>
   <textarea id="prompt"></textarea>
@@ -62,10 +62,11 @@ textarea{min-height:90px}
 
 <script>
 const $=id=>document.getElementById(id);
-const DEF_PROMPT="This is a photo of a student's worksheet or test. Read every question and give the correct answer for each, numbered the same way as on the paper. Be brief: answer first, then at most one short line of explanation for math or reasoning. Ignore the L mark in the bottom-left corner. If something is unreadable, say which question.";
+const DEF_PROMPT="This is a photo of a student's worksheet or test. Read every question and give the correct answer for each, numbered the same way as on the paper. Be brief: answer first, then at most one short line of explanation for math or reasoning. Ignore the small black L-and-square tape marker. If something is unreadable, say which question.";
 const MODELS={gemini:"gemini-flash-latest",anthropic:"claude-sonnet-5-5"};
 let cfg={provider:"gemini",key:"",model:MODELS.gemini,cam:"environment",prompt:DEF_PROMPT,size:3.5};
 try{Object.assign(cfg,JSON.parse(localStorage.getItem("cfg")||"{}"))}catch(e){}
+if(/bottom-left corner/.test(cfg.prompt))cfg.prompt=DEF_PROMPT;
 if(cfg.provider==="gemini"&&/^gemini-(2\.5|3\.8)/.test(cfg.model))cfg.model=MODELS.gemini;
 
 function fill(){$("prov").value=cfg.provider;$("key").value=cfg.key;$("model").value=cfg.model;$("camsel").value=cfg.cam;$("prompt").value=cfg.prompt;$("size").value=cfg.size;$("sizev").textContent=cfg.size}
@@ -92,7 +93,7 @@ async function startCam(){
   $("cam").style.aspectRatio=v.videoWidth+"/"+v.videoHeight;
   hold=0;absent=0;armed=true;prev=null;
   clearInterval(timer);timer=setInterval(analyze,200);
-  setStatus("Looking for the L…");
+  setStatus("Looking for the marker…");
 }
 $("start").onclick=startCam;
 $("flip").onclick=()=>{cfg.cam=cfg.cam==="user"?"environment":"user";$("camsel").value=cfg.cam;try{localStorage.setItem("cfg",JSON.stringify(cfg))}catch(e){};startCam()};
@@ -115,80 +116,99 @@ function best(get,n,m){
 }
 
 function detectL(){
-  const W=640,H=Math.round(W*v.videoHeight/v.videoWidth);
+  // Finds the tape marker ANYWHERE in the frame: an L-shaped ink blob + a small solid square inside its corner (any of 4 rotations)
+  const W=640,H=Math.round(W*v.videoHeight/v.videoWidth),N=W*H;
   c.width=W;c.height=H;ctx.drawImage(v,0,0,W,H);
-  const rx=Math.round(W*.02),rw=Math.round(W*.28),ry=Math.round(H*.68),rh=Math.round(H*.30);
-  const d=ctx.getImageData(rx,ry,rw,rh).data;
-  const lum=new Float32Array(rw*rh),hist=new Uint32Array(256);
-  for(let i=0;i<lum.length;i++){const l=.3*d[i*4]+.59*d[i*4+1]+.11*d[i*4+2];lum[i]=l;hist[Math.min(255,l|0)]++}
-  // paper brightness = 85th percentile; ink must be clearly darker (ignores faint ruled lines)
-  let acc=0,bg=255;for(let k=0;k<256;k++){acc+=hist[k];if(acc>=lum.length*.85){bg=k;break}}
-  const thr=bg*.65;
-  const m=new Uint8Array(lum.length);let dark=0;
-  for(let i=0;i<lum.length;i++){if(lum[i]<thr){m[i]=1;dark++}}
+  const d=ctx.getImageData(0,0,W,H).data;
+  const lum=new Uint8Array(N),hist=new Uint32Array(256);
+  for(let i=0;i<N;i++){const l=(.3*d[i*4]+.59*d[i*4+1]+.11*d[i*4+2])|0;lum[i]=l;hist[l]++}
+  let acc=0,bg=255;for(let k=0;k<256;k++){acc+=hist[k];if(acc>=N*.7){bg=k;break}}
   // stability: coarse sample of the whole frame vs previous
-  const full=ctx.getImageData(0,0,W,H).data;const sig=[];
-  for(let i=0;i<full.length;i+=256)sig.push(full[i]);
+  const sig=[];for(let i=0;i<d.length;i+=256)sig.push(d[i]);
   let stable=false;
   if(prev&&prev.length===sig.length){let df=0;for(let i=0;i<sig.length;i++)df+=Math.abs(sig[i]-prev[i]);stable=df/sig.length<10}
   prev=sig;
-  if(dark<8||dark/m.length>.3)return{ok:false,stable};
-  // join small pen gaps (1px dilation)
-  const m0=m.slice();for(let y=1;y<rh-1;y++)for(let x=1;x<rw-1;x++){const i=y*rw+x;if(!m0[i]&&(m0[i-1]||m0[i+1]||m0[i-rw]||m0[i+rw]))m[i]=1}
-  const minArm=Math.max(10,Math.round(W*cfg.size/100));
-  dbg='no ink blob >= '+minArm+'px';
-  // connected ink blobs (8-neighbour)
-  const lab=new Int32Array(rw*rh),stack=new Int32Array(rw*rh),comps=[];let id=0;
-  for(let s0=0;s0<m.length;s0++){
+  dbg="no marker in view";
+  if(bg<70)return{ok:false,stable};
+  const thr=bg*.45;
+  let m=new Uint8Array(N),dark=0;
+  for(let i=0;i<N;i++){if(lum[i]<thr){m[i]=1;dark++}}
+  if(dark<20||dark/N>.25)return{ok:false,stable};
+  const m0=m.slice();   // join tiny pen gaps (1px dilation)
+  for(let y=1;y<H-1;y++)for(let x=1;x<W-1;x++){const i=y*W+x;if(!m0[i]&&(m0[i-1]||m0[i+1]||m0[i-W]||m0[i+W]))m[i]=1}
+  const minArm=Math.max(14,Math.round(W*cfg.size/100)),maxArm=W*.4;
+  // label ink blobs (8-neighbour)
+  const lab=new Int32Array(N),stack=new Int32Array(N),comps=[];let id=0;
+  for(let s0=0;s0<N;s0++){
     if(!m[s0]||lab[s0])continue;
     id++;let sp=0;stack[sp++]=s0;lab[s0]=id;
     let area=0,x0=1e9,x1=-1,y0=1e9,y1=-1;
     while(sp){
-      const p=stack[--sp],x=p%rw,y=(p/rw)|0;area++;
+      const p=stack[--sp],x=p%W,y=(p/W)|0;area++;
       if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;
-      for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
-        const nx=x+dx,ny=y+dy;if(nx<0||ny<0||nx>=rw||ny>=rh)continue;
-        const q=ny*rw+nx;if(m[q]&&!lab[q]){lab[q]=id;stack[sp++]=q}
+      for(let dy=-1;dy<=1;dy++){const ny=y+dy;if(ny<0||ny>=H)continue;
+        for(let dx=-1;dx<=1;dx++){const nx=x+dx;if(nx<0||nx>=W)continue;
+          const q=ny*W+nx;if(m[q]&&!lab[q]){lab[q]=id;stack[sp++]=q}}}
+    }
+    if(area>=4)comps.push({id,area,x0,x1,y0,y1,bw:x1-x0+1,bh:y1-y0+1});
+  }
+  // orientation maps: observed (fx,fy) -> upright-L coords (u,v)
+  const R=[(x,y)=>[x,y],(x,y)=>[y,1-x],(x,y)=>[1-x,1-y],(x,y)=>[1-y,x]];
+  const cands=comps.filter(k=>k.bw>=minArm&&k.bh>=minArm&&k.bw<=maxArm&&k.bh<=maxArm&&k.bw/k.bh>.4&&k.bw/k.bh<2.5)
+                   .sort((a,b)=>b.area-a.area).slice(0,12);
+  let box=null;
+  for(const k of cands){
+    const cnt=[0,1,2,3].map(()=>({A:0,C:0,top:0,right:0}));
+    for(let y=k.y0;y<=k.y1;y++)for(let x=k.x0;x<=k.x1;x++){
+      if(lab[y*W+x]!==k.id)continue;
+      const fx=(x-k.x0)/k.bw,fy=(y-k.y0)/k.bh;
+      for(let r=0;r<4;r++){
+        const [u,vv]=R[r](fx,fy),o=cnt[r];
+        const inA=u<.5,inB=vv>.5;
+        if(inA||inB)o.A++;
+        if(u>.55&&vv<.45)o.C++;
+        if(inA&&vv<.25)o.top++;
+        if(inB&&u>.75)o.right++;
       }
     }
-    comps.push({id,area,x0,x1,y0,y1});
-  }
-  comps.sort((a,b)=>b.area-a.area);
-  let ok=false;
-  for(const k of comps.slice(0,4)){
-    const bw=k.x1-k.x0+1,bh=k.y1-k.y0+1;
-    if(bw<minArm||bh<minArm||bw>rw*.97||bh>rh*.97)continue;
-    const asp=bw/bh;if(asp<.3||asp>3.3)continue;
-    // L-shaped blob: ink hugs the left side and the bottom, upper-right is empty (works for slanted/curvy hand-drawn L)
-    let A=0,C=0,topL=0,rightB=0;
-    for(let y=k.y0;y<=k.y1;y++)for(let x=k.x0;x<=k.x1;x++){
-      if(lab[y*rw+x]!==k.id)continue;
-      const fx=(x-k.x0)/bw,fy=(y-k.y0)/bh,inA=fx<.5,inB=fy>.5;
-      if(inA||inB)A++;
-      if(fx>.55&&fy<.45)C++;
-      if(inA&&fy<.25)topL++;
-      if(inB&&fx>.75)rightB++;
+    for(let r=0;r<4;r++){
+      const o=cnt[r];
+      if(!(o.A/k.area>=.75&&o.C/k.area<=.12&&o.top>=2&&o.right>=2))continue;
+      // L-shaped blob found: look for the solid square inside its corner
+      const bx={x:k.x0/W,y:k.y0/H,w:k.bw/W,h:k.bh/H};
+      if(!box)box=bx;
+      dbg="L shape found, waiting for the square dot";
+      for(const q of comps){
+        if(q.id===k.id||q.x0<k.x0||q.x1>k.x1||q.y0<k.y0||q.y1>k.y1)continue;
+        const fw=q.bw/k.bw,fh=q.bh/k.bh;
+        if(fw<.1||fw>.6||fh<.1||fh>.6||q.bw<3||q.bh<3)continue;
+        const as=q.bw/q.bh;if(as<.5||as>2)continue;
+        if(q.area/(q.bw*q.bh)<.6)continue;
+        const [u,vv]=R[r](((q.x0+q.x1)/2-k.x0)/k.bw,((q.y0+q.y1)/2-k.y0)/k.bh);
+        if(u>.3&&vv<.7)return{ok:true,stable,box:bx};
+      }
     }
-    dbg='blob '+bw+'x'+bh+', L-fit '+Math.round(A/k.area*100)+'%, empty-corner miss '+Math.round(C/k.area*100)+'%';
-    if(A/k.area>=.75&&C/k.area<=.12&&topL>=2&&rightB>=2){ok=true;break}
   }
-  return{ok,stable};
+  return{ok:false,stable,box};
 }
 
 function analyze(){
   if(busy||!v.videoWidth)return;
   const r=detectL();
-  $("roi").classList.toggle("ok",r.ok);
+  const roi=$("roi");
+  if(r.box){roi.style.display="block";roi.style.left=r.box.x*100+"%";roi.style.top=r.box.y*100+"%";roi.style.width=r.box.w*100+"%";roi.style.height=r.box.h*100+"%"}
+  else roi.style.display="none";
+  roi.classList.toggle("ok",r.ok);
   if(r.ok){
     absent=0;
-    if(!armed){setStatus("Done. Remove the page or cover the L to scan the next one.");return}
+    if(!armed){setStatus("Done. Remove the page or cover the marker to scan the next one.");return}
     hold=(r.stable?hold+1:Math.max(0,hold-1));
-    setStatus(hold?"L found. Hold still… "+hold+"/4":"L found. Hold the paper steady…");
+    setStatus(hold?"Marker found. Hold still… "+hold+"/4":"Marker found. Hold the paper steady…");
     if(hold>=4){hold=0;armed=false;capture()}
   }else{
     hold=Math.max(0,hold-1);absent++;
-    if(absent>=6&&!armed){armed=true;setStatus("Ready for the next paper. Looking for the L…")}
-    else if(armed)setStatus("Looking for the L… ("+dbg+")");
+    if(absent>=6&&!armed){armed=true;setStatus("Ready for the next paper. Looking for the marker…")}
+    else if(armed)setStatus("Looking for the marker… ("+dbg+")");
   }
 }
 
