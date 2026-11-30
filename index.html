@@ -23,6 +23,8 @@ details{background:var(--card);border-radius:8px;padding:8px 10px;margin:8px 0}
 label{display:block;font-size:13px;color:var(--mut);margin:8px 0 2px}
 input,select,textarea{width:100%;font:inherit;padding:8px;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--fg)}
 textarea{min-height:90px}
+.ref{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;margin:4px 0;word-break:break-all}
+.ref button{padding:3px 9px;font-size:12px}
 .res{background:var(--card);border-radius:10px;padding:10px;margin:10px 0}
 .res img{width:110px;float:right;margin:0 0 6px 10px;border-radius:6px}
 .res pre{white-space:pre-wrap;word-break:break-word;font:inherit;margin:6px 0 0}
@@ -30,7 +32,7 @@ textarea{min-height:90px}
 </style>
 </head>
 <body>
-<h1>Auto Answer Scanner <small style="font-size:12px;color:var(--mut)">v8</small></h1>
+<h1>Auto Answer Scanner <small style="font-size:12px;color:var(--mut)">v11</small></h1>
 <div id="cam"><video id="v" playsinline muted></video><div id="roi"></div><div id="flash"></div></div>
 <div id="status">Press “Start camera”, then stick the tape marker (L with a square dot) anywhere on the paper.</div>
 <div class="row">
@@ -51,6 +53,9 @@ textarea{min-height:90px}
   <select id="camsel"><option value="environment">Back camera</option><option value="user">Front camera</option></select>
   <label>Smallest marker to detect: <b id="sizev"></b>% of paper width (lower = accepts smaller L)</label>
   <input id="size" type="range" min="1.5" max="12" step="0.5">
+  <label>Reference PDFs / notes: the AI's main source of truth (saved on this phone)</label>
+  <input type="file" id="pdfs" accept="application/pdf,.pdf,.txt,.md" multiple>
+  <div id="pdflist"></div>
   <label>Instructions for the AI</label>
   <textarea id="prompt"></textarea>
   <div class="row"><button class="p" id="save">Save settings</button><button id="test">Test AI</button><button id="lm">List models</button></div>
@@ -243,6 +248,43 @@ async function sendCard(card,url){
   clearInterval(tm);busy=false;
 }
 
+// ---- reference files (stored in IndexedDB; sent with every scan)
+const REFNOTE="Reference materials are attached above. Treat them as the main source of truth for the answers: use their facts, terms and wording, and never contradict them. If a question is not covered by them, still give your best answer but add (not in reference).\n\n";
+const ACC="Read each question carefully and answer exactly what is asked. If the photo or handwriting is unclear, say so instead of guessing.\n\n";
+function idb(){return new Promise((res,rej)=>{const q=indexedDB.open("scanner",1);q.onupgradeneeded=()=>q.result.createObjectStore("refs",{keyPath:"name"});q.onsuccess=()=>res(q.result);q.onerror=()=>rej(q.error)})}
+async function refAll(){const db=await idb();return new Promise((res,rej)=>{const r=db.transaction("refs").objectStore("refs").getAll();r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)})}
+async function refPut(o){const db=await idb();return new Promise((res,rej)=>{const t=db.transaction("refs","readwrite");t.objectStore("refs").put(o);t.oncomplete=res;t.onerror=()=>rej(t.error)})}
+async function refDel(n){const db=await idb();return new Promise((res,rej)=>{const t=db.transaction("refs","readwrite");t.objectStore("refs").delete(n);t.oncomplete=res;t.onerror=()=>rej(t.error)})}
+const readB64=f=>new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result.split(",")[1]);r.onerror=rej;r.readAsDataURL(f)});
+async function renderRefs(){
+  const box=$("pdflist");box.textContent="";
+  let L=[];try{L=await refAll()}catch(e){box.textContent="Can't store files in this browser.";return}
+  let tot=0;
+  L.forEach(r=>{
+    tot+=r.size;
+    const row=document.createElement("div");row.className="ref";
+    const t=document.createElement("span");t.textContent=r.name+" ("+(r.size/1048576).toFixed(1)+" MB)";
+    const b=document.createElement("button");b.textContent="Remove";
+    b.onclick=async()=>{await refDel(r.name);renderRefs()};
+    row.append(t,b);box.appendChild(row);
+  });
+  if(L.length){
+    const n=document.createElement("div");n.className="ref";
+    n.textContent="Total "+(tot/1048576).toFixed(1)+" MB"+(tot>12*1048576?" - too big, the AI may refuse. Keep it under about 12 MB.":". Sent with every scan, so smaller = faster.");
+    box.appendChild(n);
+  }
+}
+$("pdfs").onchange=async e=>{
+  for(const f of e.target.files){
+    try{
+      const pdf=/pdf/i.test(f.type)||/\.pdf$/i.test(f.name);
+      await refPut({name:f.name,pdf,size:f.size,data:pdf?await readB64(f):await f.text()});
+    }catch(err){setStatus("Could not save "+f.name+": "+err.message)}
+  }
+  e.target.value="";renderRefs();
+};
+renderRefs();
+
 async function tfetch(u,o,ms=60000){
   const ac=new AbortController(),t=setTimeout(()=>ac.abort(),ms);
   try{return await fetch(u,{...o,signal:ac.signal})}
@@ -268,10 +310,14 @@ $("test").onclick=testAI;$("lm").onclick=listModels;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const busyErr=e=>[408,429,500,502,503,504,529].includes(e.status)||/high demand|overload|unavailable|try again later/i.test(e.message||"");
 const GL="https://generativelanguage.googleapis.com/v1beta/models";
-async function geminiCall(model,b64,txt){
+async function geminiCall(model,b64,txt,refs){
+  const parts=[];
+  refs.forEach(r=>parts.push(r.pdf?{inline_data:{mime_type:"application/pdf",data:r.data}}:{text:"Reference notes ("+r.name+"):\n"+r.data}));
+  parts.push({text:(refs.length?REFNOTE:"")+ACC+(txt||cfg.prompt)});
+  if(b64)parts.push({inline_data:{mime_type:"image/jpeg",data:b64}});
   const r=await tfetch(GL+"/"+encodeURIComponent(model)+":generateContent",{
     method:"POST",headers:{"Content-Type":"application/json","x-goog-api-key":cfg.key},
-    body:JSON.stringify({contents:[{parts:[{text:txt||cfg.prompt}].concat(b64?[{inline_data:{mime_type:"image/jpeg",data:b64}}]:[])}]})},30000);
+    body:JSON.stringify({contents:[{parts}],generationConfig:{temperature:0}})},refs.length?90000:30000);
   const j=await r.json().catch(()=>({}));
   if(!r.ok){const e=new Error(j.error?.message||("HTTP "+r.status));e.status=r.status;throw e}
   return (j.candidates?.[0]?.content?.parts||[]).map(p=>p.text||"").join("")||"(no answer returned)";
@@ -281,14 +327,14 @@ async function fallbackModels(){
   let j={};
   try{const r=await tfetch(GL+"?pageSize=100",{headers:{"x-goog-api-key":cfg.key}},15000);j=await r.json()}catch(e){}
   return base.concat((j.models||[]).filter(m=>(m.supportedGenerationMethods||[]).includes("generateContent"))
-    .map(m=>m.name.replace("models/","")).filter(n=>/flash/.test(n)&&!/image|tts|audio|live|embed|robotics|computer|thinking|exp/.test(n)&&n!==cfg.model)
+    .map(m=>m.name.replace("models/","")).filter(n=>/flash/.test(n)&&!/image|tts|audio|live|embed|robotics|computer|thinking|exp|omni|custom|lyria|banana/.test(n)&&n!==cfg.model)
     .sort().reverse().filter(n=>!base.includes(n))).slice(0,5);
 }
-async function askGemini(b64,txt){
+async function askGemini(b64,txt,refs){
   let models=[cfg.model],expanded=false,lastErr;
   for(let i=0;i<models.length;i++){
     for(let a=0;a<(i?1:2);a++){
-      try{note=i?" (backup: "+models[i]+")":"";return await geminiCall(models[i],b64,txt)}
+      try{note=i?" (backup: "+models[i]+")":"";return await geminiCall(models[i],b64,txt,refs)}
       catch(e){
         lastErr=e;
         if(!busyErr(e)){if(i===0)throw e;break}
@@ -299,14 +345,19 @@ async function askGemini(b64,txt){
   }
   throw new Error("Google's AI is too busy right now. Wait a minute and tap Try again. ("+lastErr.message+")");
 }
-async function askAnthropic(b64,txt){
+async function askAnthropic(b64,txt,refs){
   let lastErr;
+  const content=[];
+  refs.forEach(r=>content.push(r.pdf?{type:"document",source:{type:"base64",media_type:"application/pdf",data:r.data}}:{type:"text",text:"Reference notes ("+r.name+"):\n"+r.data}));
+  if(refs.length)content[content.length-1].cache_control={type:"ephemeral"}; // repeat scans within ~5 min reuse the cached PDFs (cheaper, faster)
+  if(b64)content.push({type:"image",source:{type:"base64",media_type:"image/jpeg",data:b64}});
+  content.push({type:"text",text:(refs.length?REFNOTE:"")+ACC+(txt||cfg.prompt)});
   for(let a=0;a<3;a++){
     try{
       const r=await tfetch("https://api.anthropic.com/v1/messages",{
         method:"POST",
         headers:{"content-type":"application/json","x-api-key":cfg.key,"anthropic-version":"2023-06-01","anthropic-dangerous-direct-browser-access":"true"},
-        body:JSON.stringify({model:cfg.model,max_tokens:2000,messages:[{role:"user",content:(b64?[{type:"image",source:{type:"base64",media_type:"image/jpeg",data:b64}}]:[]).concat([{type:"text",text:txt||cfg.prompt}])}]})},45000);
+        body:JSON.stringify({model:cfg.model,max_tokens:2000,temperature:0,messages:[{role:"user",content}]})},refs.length?90000:45000);
       const j=await r.json().catch(()=>({}));
       if(!r.ok){const e=new Error(j.error?.message||("HTTP "+r.status));e.status=r.status;throw e}
       return (j.content||[]).map(p=>p.text||"").join("")||"(no answer returned)";
@@ -316,7 +367,8 @@ async function askAnthropic(b64,txt){
 }
 async function askAI(b64,txt){
   if(!cfg.key)throw new Error("Add your API key in Settings first.");
-  return cfg.provider==="gemini"?askGemini(b64,txt):askAnthropic(b64,txt);
+  let refs=[];try{refs=await refAll()}catch(e){}
+  return cfg.provider==="gemini"?askGemini(b64,txt,refs):askAnthropic(b64,txt,refs);
 }
 </script>
 </body>
